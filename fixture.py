@@ -1854,6 +1854,9 @@ class DMX_Fixture(PropertyGroup):
         if ctc[0] is not None:
             color_temperature = self.get_color_temperature(*ctc)
 
+        self.fold_master_geometries_into_pixels(
+            rgb_mixing_geometries, shutter_dimmer_geometries
+        )
         for geometry, colors in rgb_mixing_geometries.items():
             if len(rgb_mixing_geometries) == 1:
                 geometry = None
@@ -2114,6 +2117,57 @@ class DMX_Fixture(PropertyGroup):
             if d > 0:
                 background_dimmer.keyframe_insert("default_value", frame=current_frame)
         return
+
+    def geometry_has_emitter(self, geometry):
+        """True if updateRGB/update_shutter_dimmer would match a lens or light
+        for this geometry (same two matching rules)."""
+        geometry = geometry.replace(" ", "_")
+        for emitter_material in self.emitter_materials:
+            if geometry in emitter_material.name or any(
+                g == geometry for g in emitter_material.get("parent_geometries", [])
+            ):
+                return True
+        for light in self.lights:
+            if geometry in light.object.data.name or any(
+                g == geometry for g in light.object.data.get("parent_geometries", [])
+            ):
+                return True
+        return False
+
+    def fold_master_geometries_into_pixels(
+        self, rgb_mixing_geometries, shutter_dimmer_geometries
+    ):
+        """LCC local patch: master dimmer and whole-fixture colours on pixel fixtures.
+        Pixel bars such as the COLORdash Batten H12X IP 59Ch put the grand master
+        dimmer and the whole-bar amber/white/UV on a geometry (Body) that has no
+        lens or light, so those values used to reach no emitter. Move them onto
+        every pixel geometry: the master multiplies each pixel's dimmer (the
+        virtual pixel dimmer if one is set, else 1), and the whole-bar colours fill
+        each pixel's empty non-RGB slots, so colors_to_rgb adds them on top of the
+        pixel's own RGB. Only fixtures with two or more emitting colour geometries
+        are touched, and only values that reached no emitter are moved."""
+        pixel_geometries = [
+            g for g in rgb_mixing_geometries if self.geometry_has_emitter(g)
+        ]
+        if len(pixel_geometries) < 2:
+            return  # single-emitter fixtures keep the "apply to all" path
+        for master in [g for g in rgb_mixing_geometries if g not in pixel_geometries]:
+            wash = rgb_mixing_geometries.pop(master)
+            for g in pixel_geometries:
+                colors = rgb_mixing_geometries[g]
+                for i in range(3, 12):  # W, WW, CW, Amber, Lime, UV, C, M, Y
+                    if wash[i] is not None and colors[i] is None:
+                        colors[i] = wash[i]
+        for master in [
+            g for g in shutter_dimmer_geometries if not self.geometry_has_emitter(g)
+        ]:
+            m_dimmer, _, m_strobe = shutter_dimmer_geometries.pop(master)
+            m_dimmer = 1 if m_dimmer is None else m_dimmer
+            for g in pixel_geometries:
+                sd = shutter_dimmer_geometries.setdefault(g, [None, None, None])
+                sd[0] = (1 if sd[0] is None else sd[0]) * m_dimmer
+                if sd[2] is None:
+                    sd[2] = m_strobe
 
     def update_shutter_dimmer(
         self, dimmer, shutter, strobe, geometry, zoom, current_frame
