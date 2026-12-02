@@ -914,6 +914,24 @@ class DMX_PT_Fixtures(Panel):
 
         layout.menu("DMX_MT_Fixture", text=_("Fixtures"), icon="OUTLINER_DATA_LIGHT")
 
+        # LCC local patch: Focus blur settings of the selected fixtures
+        for fixture in dmx.selectedFixtures():
+            if not fixture.has_focus_blur():
+                continue
+            box = layout.box()
+            box.label(text=f"{fixture.name}: {_('Focus Blur')}", icon="LIGHT_SPOT")
+            col = box.column(align=True)
+            col.prop(fixture, "focus_sharp")
+            col.prop(fixture, "focus_blur_range")
+            col.prop(fixture, "focus_blur_strength")
+            if "focus_value" in fixture:
+                focus = fixture["focus_value"]
+                blur = fixture.focus_blur_amount(focus)
+                box.label(
+                    text=f"{_('Focus now')} {focus * 100:.1f}%, "
+                    f"{_('blur')} {blur * 100:.0f}%"
+                )
+
 
 class DMX_UL_Fixtures(UIList):
     def str_to_digit(self, s):

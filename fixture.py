@@ -75,6 +75,14 @@ from .color_utils import (
 STRENGTH = "Strength"
 COLOR = "Color"
 
+# LCC local patch: Focus1 softens the beam edge and blurs the gobo.
+# Blur grows with the distance of Focus from a per-fixture "sharp" value.
+FOCUS_SHARP_TOLERANCE = 0.5 / 255  # half a coarse DMX step counts as sharp
+FOCUS_BLUR_MAX_SPOT_BLEND = 0.5  # spot blend at full blur, strength 1
+FOCUS_BLUR_MAX_GOBO_RADIUS = 0.03  # gobo blur radius at full blur, gobo plane UV
+FOCUS_BLUR_TAPS = 16  # texture samples per gobo/iris image (power of two)
+FOCUS_BLUR_GOLDEN_ANGLE = math.pi * (3 - math.sqrt(5))
+
 _ = DMX_Lang._
 # fmt: off
 
@@ -577,6 +585,36 @@ class DMX_Fixture(PropertyGroup):
         name = _("Use High Quality Models"),
         description = _("Use high quality mesh files if present"),
         default = False)
+
+    def on_focus_blur_settings(self, context):
+        if "focus_value" in self:
+            self.update_focus(self["focus_value"])
+
+    focus_sharp: FloatProperty(
+        name = _("Sharp Focus (estimate)"),
+        description = _("Focus value (% of the DMX range, as on the console) at which the beam and gobo are sharp. An estimate: tune it by eye"),
+        subtype = "PERCENTAGE",
+        min = 0.0,
+        max = 100.0,
+        default = 50.0,
+        update = on_focus_blur_settings)
+
+    focus_blur_range: FloatProperty(
+        name = _("Blur Range"),
+        description = _("How far Focus must move from the sharp value (in % of the DMX range) for full blur"),
+        subtype = "PERCENTAGE",
+        min = 1.0,
+        max = 100.0,
+        default = 40.0,
+        update = on_focus_blur_settings)
+
+    focus_blur_strength: FloatProperty(
+        name = _("Blur Strength"),
+        description = _("Scales the edge softness and gobo blur at full blur"),
+        min = 0.0,
+        max = 2.0,
+        default = 1.0,
+        update = on_focus_blur_settings)
 
     # fmt: on
 
@@ -1256,6 +1294,7 @@ class DMX_Fixture(PropertyGroup):
         color4 = None
         ctc = None, None
         iris = None
+        focus = None
         rgb_mixing_geometries = {}
         xyz_moving_geometries = {}
         xyz_rotating_geometries = {}
@@ -1686,6 +1725,9 @@ class DMX_Fixture(PropertyGroup):
                 ctc = channel_function_physical_value, dmx_value_coarse
             elif channel_function_attribute == "Iris":
                 iris = channel_function_physical_value
+            elif channel_function_attribute == "Focus1":
+                # fraction of the DMX range, as the console shows it
+                focus = dmx_value_final / (65535 if channel.offsets_bytes > 1 else 255)
             elif channel_function_attribute == "Gobo1":
                 gobo1[0] = channel_set_wheel_slot
             elif channel_function_attribute == "Gobo1Pos":
@@ -1885,6 +1927,9 @@ class DMX_Fixture(PropertyGroup):
             if 0 <= iris <= 255:
                 iris = 12 - (iris * 12)
                 self.update_iris(iris, current_frame)
+
+        if focus is not None:  # after update_iris: the iris blur uses the iris size
+            self.update_focus(focus, current_frame)
 
         for geometry, xyz in xyz_moving_geometries.items():
             self.updatePosition(
@@ -2348,6 +2393,170 @@ class DMX_Fixture(PropertyGroup):
         ctc -= ctc % -100  # round to full 100s
         return kelvin_table[ctc]
 
+    def has_focus_blur(self):
+        return any(
+            channel.attribute == "Focus1" or channel.has_attribute("Focus1")
+            for channel in self.channels
+        )
+
+    def focus_blur_amount(self, focus):
+        """0 (sharp) to 1 (full blur), from Focus as a fraction of its DMX range."""
+        distance = abs(focus - self.focus_sharp / 100)
+        if distance <= FOCUS_SHARP_TOLERANCE:
+            return 0.0
+        return min(1.0, distance / (self.focus_blur_range / 100))
+
+    def update_focus(self, focus, current_frame=None):
+        self["focus_value"] = focus
+        self.update_beam_blur(self.focus_blur_amount(focus), current_frame)
+
+    def update_beam_blur(self, blur, current_frame=None):
+        """Soften the beam edge (spot blend) and blur the gobo and iris images.
+        blur: 0 = sharp (as BlenderDMX draws it without this patch), 1 = full blur.
+        Frost could feed the same function, combined with the Focus blur."""
+        blur = blur * self.focus_blur_strength
+        spot_blend = min(1.0, blur * FOCUS_BLUR_MAX_SPOT_BLEND)
+        gobo_radius = blur * FOCUS_BLUR_MAX_GOBO_RADIUS
+
+        for obj in self.collection.objects:  # EEVEE
+            if "gobo" in obj.get("geometry_type", ""):
+                material = self.gobo_materials[obj.name].material
+                self.set_gobo_blur(material.node_tree, gobo_radius, current_frame)
+
+        for light in self.lights:  # CYCLES
+            light_obj = light.object
+            if hasattr(light_obj.data, "spot_blend"):
+                light_obj.data.spot_blend = spot_blend
+                if current_frame and self.dmx_cache_dirty:
+                    light_obj.data.keyframe_insert(
+                        data_path="spot_blend", frame=current_frame
+                    )
+            if light_obj.data.node_tree is not None:
+                self.set_gobo_blur(light_obj.data.node_tree, gobo_radius, current_frame)
+
+    def set_gobo_blur(self, node_tree, radius, current_frame=None):
+        nodes = node_tree.nodes
+        radius_node = nodes.get("FocusBlurRadius")
+        if radius_node is None:
+            if radius <= 0:
+                return  # never blurred: keep the node tree as BlenderDMX built it
+            radius_node = self.add_gobo_blur_nodes(node_tree)
+        radius_node.outputs[0].default_value = radius
+        sockets = [radius_node.outputs[0]]
+
+        iris_radius_node = nodes.get("FocusBlurIrisRadius")
+        iris_size = nodes.get("Iris Size")
+        if iris_radius_node is not None and iris_size is not None:
+            # the iris image is looked up at (uv - 0.5) * iris size + 0.5
+            iris_radius_node.outputs[0].default_value = (
+                radius * iris_size.inputs[3].default_value
+            )
+            sockets.append(iris_radius_node.outputs[0])
+
+        for name in ("FocusBlurGobo1", "FocusBlurGobo2", "FocusBlurIris"):
+            switch = nodes.get(f"{name}Switch")
+            if switch is not None:
+                switch.inputs[0].default_value = 1 if radius > 0 else 0
+                sockets.append(switch.inputs[0])
+
+        if current_frame and self.dmx_cache_dirty:
+            for socket in sockets:
+                socket.keyframe_insert(data_path="default_value", frame=current_frame)
+
+    def add_gobo_blur_nodes(self, node_tree):
+        """Average FOCUS_BLUR_TAPS samples of each gobo and iris image over a disc.
+        A switch feeds the original image through while sharp."""
+        nodes = node_tree.nodes
+        links = node_tree.links
+        radius_node = nodes.new("ShaderNodeValue")
+        radius_node.name = radius_node.label = "FocusBlurRadius"
+        iris_radius_node = nodes.new("ShaderNodeValue")
+        iris_radius_node.name = iris_radius_node.label = "FocusBlurIrisRadius"
+
+        gobo_radius = radius_node.outputs[0]
+        iris_radius = iris_radius_node.outputs[0]
+        for prefix, texture_name, base_name, radius_socket in (
+            ("FocusBlurGobo1", "Gobo1Texture", "Gobo1Rotation", gobo_radius),
+            ("FocusBlurGobo2", "Gobo2Texture", "Gobo2Rotation", gobo_radius),
+            ("FocusBlurIris", "Iris", "Iris Vector", iris_radius),
+        ):
+            texture = nodes.get(texture_name)
+            base = nodes.get(base_name)
+            if texture is None or base is None or not texture.outputs[0].links:
+                continue
+            target = texture.outputs[0].links[0].to_socket
+
+            total = None
+            for k in range(FOCUS_BLUR_TAPS):
+                distance = math.sqrt((k + 0.5) / FOCUS_BLUR_TAPS)
+                angle = k * FOCUS_BLUR_GOLDEN_ANGLE
+                offset = nodes.new("ShaderNodeVectorMath")
+                offset.name = f"{prefix}Offset{k}"
+                offset.operation = "MULTIPLY_ADD"
+                offset.inputs[0].default_value = (
+                    distance * math.cos(angle),
+                    distance * math.sin(angle),
+                    0,
+                )
+                links.new(radius_socket, offset.inputs[1])
+                links.new(base.outputs[0], offset.inputs[2])
+
+                tap = nodes.new("ShaderNodeTexImage")
+                tap.name = f"{prefix}Tap{k}"
+                tap.extension = texture.extension
+                tap.interpolation = texture.interpolation
+                self.copy_gobo_image(texture, tap)
+                links.new(offset.outputs[0], tap.inputs[0])
+
+                if total is None:
+                    total = tap.outputs[0]
+                    continue
+                add = nodes.new("ShaderNodeMix")
+                add.name = f"{prefix}Sum{k}"
+                add.data_type = "RGBA"
+                add.blend_type = "ADD"
+                add.inputs[0].default_value = 1
+                links.new(total, add.inputs[6])
+                links.new(tap.outputs[0], add.inputs[7])
+                total = add.outputs[2]
+
+            average = nodes.new("ShaderNodeMix")
+            average.name = f"{prefix}Average"
+            average.data_type = "RGBA"
+            average.blend_type = "MULTIPLY"
+            average.inputs[0].default_value = 1
+            average.inputs[7].default_value = (1 / FOCUS_BLUR_TAPS,) * 3 + (1,)
+            links.new(total, average.inputs[6])
+
+            switch = nodes.new("ShaderNodeMix")
+            switch.name = f"{prefix}Switch"
+            switch.data_type = "RGBA"
+            switch.blend_type = "MIX"
+            switch.inputs[0].default_value = 0
+            links.new(texture.outputs[0], switch.inputs[6])
+            links.new(average.outputs[2], switch.inputs[7])
+            links.new(switch.outputs[2], target)
+
+        return radius_node
+
+    def copy_gobo_image(self, texture, tap, current_frame=None):
+        tap.image = texture.image
+        tap.image_user.frame_duration = texture.image_user.frame_duration
+        tap.image_user.use_auto_refresh = texture.image_user.use_auto_refresh
+        tap.image_user.frame_offset = texture.image_user.frame_offset
+        if current_frame and self.dmx_cache_dirty:
+            tap.image_user.keyframe_insert(
+                data_path="frame_offset", frame=current_frame
+            )
+
+    def sync_gobo_blur_taps(self, node_tree, n, current_frame=None):
+        texture = node_tree.nodes.get(f"Gobo{n}Texture")
+        for k in range(FOCUS_BLUR_TAPS):
+            tap = node_tree.nodes.get(f"FocusBlurGobo{n}Tap{k}")
+            if tap is None:
+                return
+            self.copy_gobo_image(texture, tap, current_frame)
+
     def update_iris(self, iris, current_frame):
         for obj in self.collection.objects:  # EEVEE
             if "gobo" in obj.get("geometry_type", ""):
@@ -2773,6 +2982,7 @@ class DMX_Fixture(PropertyGroup):
                     texture.image_user.keyframe_insert(
                         data_path="frame_offset", frame=current_frame
                     )
+                self.sync_gobo_blur_taps(material.node_tree, n, current_frame)
                 break
 
         for light in self.lights:  # CYCLES
@@ -2789,6 +2999,7 @@ class DMX_Fixture(PropertyGroup):
                 texture.image_user.keyframe_insert(
                     data_path="frame_offset", frame=current_frame
                 )
+            self.sync_gobo_blur_taps(light_obj.data.node_tree, n, current_frame)
 
     def set_spot_diameter_to_point(self, light_obj):
         if bpy.context.scene.dmx.reduced_beam_diameter_in_cycles == "REDUCED":
