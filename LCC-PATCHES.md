@@ -12,6 +12,7 @@ Sam's local changes to BlenderDMX for the Lifeway Church Celina (LCC) sanctuary 
 | Pixel addressing of multipixel fixtures (#373) | none, already in `main` | Merged upstream in ff82a30 |
 | Fuze Focus blur | `feat: soften beam edge and blur gobo from Focus1` | Local only, not reported upstream |
 | Master dimmer and whole-bar amber/white/UV on pixel fixtures | `feat: apply master dimmer and whole-bar amber/white/UV to pixel fixtures` | Local only, not reported upstream |
+| Vista Preview opens in Rendered | `feat: open the Vista Preview workspace in Rendered shading` | Local only, LCC-specific, not for upstream |
 
 ## 1. Pixel addressing (#373), now upstream
 
@@ -50,6 +51,20 @@ Sam's local changes to BlenderDMX for the Lifeway Church Celina (LCC) sanctuary 
 - **Scope:** fixtures with two or more emitting colour geometries plus an emitter-less one. In the sanctuary file
   that is only the five 59-ch bars. The 14-ch bars and every other fixture are unchanged.
 - **Background:** `AVL/.agents/tasks/sanctuary-59ch-fix2/report.md` (proposal) and `sanctuary-59ch-diagnosis/`.
+
+## 4. Vista Preview opens in Rendered (`lcc_viewport.py`, two calls in `__init__.py`)
+- **What:** a persistent `load_post` handler. After a file opens, it sets the 3D view(s) of the workspace named
+  "Vista Preview" to Rendered, on every screen of that workspace. While the file is open, a check every 0.5 s
+  (`bpy.app.timers`) sets any Vista Preview screen it has not seen yet to Rendered once. That covers the copy Blender
+  makes for Window > New Main Window and a second main window switching to the Vista Preview tab. Screens it has
+  already set are left alone, so a manual Z > Solid stays until the next open. Window > New Window is not covered:
+  it opens a child window with no workspace tabs, so it can't show Vista Preview.
+- **Why:** Blender resets every Rendered 3D view to Solid when it reads a .blend, and when it copies a screen. No
+  setting keeps it (`AVL/.agents/tasks/sanctuary-vista-preview-shading/report.md`).
+- **Scope:** nothing happens in a file without a "Vista Preview" workspace. Other workspaces, the scene and DMX are
+  not touched, and no timer runs. It registers after BlenderDMX's handlers and unregisters first, before BlenderDMX's
+  `load_post.clear()`. The remove is guarded, so either order is safe.
+- **Details and tests:** `AVL/.agents/tasks/sanctuary-cyc-narrow-handler/report.md`.
 
 ## After upstream releases a new version
 

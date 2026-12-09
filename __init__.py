@@ -43,6 +43,7 @@ from .panels import profiles as Profiles
 from .gdtf_file import DMX_GDTF_File
 
 from . import in_gdtf, in_out_mvr
+from . import lcc_viewport
 from .dmx import DMX
 from .dmx_temp_data import DMX_TempData
 
@@ -159,11 +160,13 @@ def register():
     bpy.app.handlers.load_post.append(onLoadFile)
     bpy.app.handlers.save_pre.append(onSavePre)
     bpy.app.handlers.undo_post.append(onUndo)
+    lcc_viewport.register()  # LCC local patch
 
     bpy.app.timers.register(onRegister, first_interval=1.0)
 
 
 def unregister():
+    lcc_viewport.unregister()  # LCC local patch, before load_post.clear()
     DMX_GDTF_File.write_cache()
     # Stop ArtNet
     DMX_ArtNet.disable()
