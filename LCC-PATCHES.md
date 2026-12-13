@@ -13,6 +13,7 @@ Sam's local changes to BlenderDMX for the Lifeway Church Celina (LCC) sanctuary 
 | Fuze Focus blur | `feat: soften beam edge and blur gobo from Focus1` | Local only, not reported upstream |
 | Master dimmer and whole-bar amber/white/UV on pixel fixtures | `feat: apply master dimmer and whole-bar amber/white/UV to pixel fixtures` | Local only, not reported upstream |
 | Vista Preview opens in Rendered | `feat: open the Vista Preview workspace in Rendered shading` | Local only, LCC-specific, not for upstream |
+| Gobo spin runs live, without the timeline | `feat: spin rotating gobos live from network DMX` | Local only, not reported upstream |
 
 ## 1. Pixel addressing (#373), now upstream
 
@@ -66,6 +67,18 @@ Sam's local changes to BlenderDMX for the Lifeway Church Celina (LCC) sanctuary 
   `load_post.clear()`. The remove is guarded, so either order is safe.
 - **Details and tests:** `AVL/.agents/tasks/sanctuary-cyc-narrow-handler/report.md`.
 
+## 5. Live gobo spin (`fixture.py`, `dmx.py`)
+
+- **What:** while a network input (sACN, Art-Net, Sinette, PSN) runs BlenderDMX's 24 Hz render timer, a gobo
+  rotation value (Gobo1PosRotate/Gobo2PosRotate, degrees per second from the profile) is stored on the fixture and
+  the timer adds speed x real elapsed time to the gobo angle. Index values set the exact angle, speed 0 holds it, and
+  a hidden gobo stops spinning. Upstream's frame driver is still used when recording keyframes (auto-keying or the
+  Recorder) and when no network input runs (the programmer alone).
+- **Why:** upstream's driver `speed * frame / fps` only moves while the timeline plays. With it stopped, each new
+  spin value just jumps the gobo to a fixed angle (speed x current frame / fps).
+- **Scope:** only fixtures with a live spin speed are touched on each tick. In the sanctuary file: the two Fuze SFX.
+- **Details and tests:** `AVL/.agents/tasks/blenderdmx-gobo-spin/report.md`.
+
 ## After upstream releases a new version
 
 1. In the main clone, update `main`: `git -C /Users/sam/development/blender-dmx pull --ff-only`.
@@ -73,4 +86,5 @@ Sam's local changes to BlenderDMX for the Lifeway Church Celina (LCC) sanctuary 
    does, drop that commit.
 3. Rebase: `git -C /Users/sam/development/blender-dmx/.worktrees/lcc rebase main`. Fix any conflicts.
 4. Restart Blender, open `sanctuary-lights.blend` and tick Enable sACN Input (sidebar > DMX > Protocols > sACN).
-5. Check the Fuze Focus (the "Focus now" line moves) and a 59-ch bar's master dimmer in Vista.
+5. Check the Fuze Focus (the "Focus now" line moves), a 59-ch bar's master dimmer and a Fuze gobo spin (it turns
+   with the timeline stopped) in Vista.

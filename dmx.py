@@ -104,6 +104,9 @@ from .color_utils import (
 
 _ = DMX_Lang._
 
+# LCC local patch: time of the last run_render tick, for the live gobo spin.
+_gobo_spin_tick = {"last": None}
+
 
 class DMX(PropertyGroup):
     # Base classes to be registered
@@ -2831,6 +2834,7 @@ class DMX(PropertyGroup):
             if is_running:
                 return
             self._wm_dmx.render_running = True
+            _gobo_spin_tick["last"] = None
             bpy.app.timers.register(self.run_render)
         else:
             if len(DMX_PSN._instances) > 0:
@@ -2852,4 +2856,16 @@ class DMX(PropertyGroup):
         if not self._wm_dmx.render_running:
             return None
         self.render()
+        self.advance_gobo_spin()
         return 1.0 / 24
+
+    def advance_gobo_spin(self):
+        # LCC local patch: live gobo spin without the timeline (fixture.set_gobo_rotation).
+        now = time.monotonic()
+        last = _gobo_spin_tick["last"]
+        _gobo_spin_tick["last"] = now
+        if last is None or self._wm_dmx.pause_render:
+            return
+        dt = min(now - last, 0.25)  # no jump after a stall
+        for fixture_ in self.fixtures:
+            fixture_.advance_gobo_spin(dt)

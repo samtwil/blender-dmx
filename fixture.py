@@ -1922,9 +1922,13 @@ class DMX_Fixture(PropertyGroup):
 
         if gobo1[0] is not None:
             self.update_gobo(gobo1, 1, current_frame)
+        else:
+            self.stop_gobo_spin([1])
 
         if gobo2[0] is not None:
             self.update_gobo(gobo2, 2, current_frame)
+        else:
+            self.stop_gobo_spin([2])
 
         if iris is not None:
             if 0 <= iris <= 255:
@@ -2664,8 +2668,11 @@ class DMX_Fixture(PropertyGroup):
             self.set_gobo_indexing(gobo[1], n, current_frame=current_frame)
         elif gobo[2] is not None:
             self.set_gobo_rotation(gobo[2], n, current_frame=current_frame)
+        else:
+            self.stop_gobo_spin([n])
 
     def set_gobo_indexing(self, value, n, current_frame):
+        self.stop_gobo_spin([n])  # index: a fixed angle, no live spin
         for obj in self.collection.objects:  # EEVEE
             if "gobo" in obj.get("geometry_type", ""):
                 material = self.gobo_materials[obj.name].material
@@ -2689,6 +2696,18 @@ class DMX_Fixture(PropertyGroup):
                 )
 
     def set_gobo_rotation(self, value, n, current_frame):
+        recording = current_frame and self.dmx_cache_dirty
+        if not recording and bpy.context.window_manager.dmx.render_running:
+            # LCC local patch: live network input. DMX.run_render turns the gobo by
+            # speed x real elapsed time (advance_gobo_spin), so it spins without the
+            # timeline playing. The frame driver below would hold it at the angle
+            # speed x frame / fps until the frame changes. Speed 0 holds the angle.
+            self[f"gobo{n}_spin_speed"] = value
+            for socket in self.gobo_rotation_sockets(n):
+                socket.driver_remove("default_value")
+            return
+
+        self.stop_gobo_spin([n])
         for obj in self.collection.objects:  # EEVEE
             if "gobo" in obj.get("geometry_type", ""):
                 material = self.gobo_materials[obj.name].material
@@ -2713,6 +2732,37 @@ class DMX_Fixture(PropertyGroup):
                 gobo_rotation.inputs[3].keyframe_insert(
                     data_path="default_value", frame=current_frame
                 )
+
+    def gobo_rotation_sockets(self, n):
+        sockets = []
+        for obj in self.collection.objects:  # EEVEE
+            if "gobo" in obj.get("geometry_type", ""):
+                material = self.gobo_materials[obj.name].material
+                node = material.node_tree.nodes.get(f"Gobo{n}Rotation")
+                if node is not None:
+                    sockets.append(node.inputs[3])
+
+        for light in self.lights:  # CYCLES
+            node = light.object.data.node_tree.nodes.get(f"Gobo{n}Rotation")
+            if node is not None:
+                sockets.append(node.inputs[3])
+        return sockets
+
+    def stop_gobo_spin(self, ns):
+        for n in ns:
+            if self.get(f"gobo{n}_spin_speed"):
+                self[f"gobo{n}_spin_speed"] = 0.0
+
+    def advance_gobo_spin(self, dt):
+        # LCC local patch: called from DMX.run_render with the real seconds since the
+        # last tick. Only fixtures with a live spin speed (degrees/s) are touched.
+        for n in (1, 2):
+            speed = self.get(f"gobo{n}_spin_speed")
+            if not speed:
+                continue
+            step = math.radians(speed) * dt
+            for socket in self.gobo_rotation_sockets(n):
+                socket.default_value = math.fmod(socket.default_value + step, math.tau)
 
     def updatePosition(self, geometry=None, x=None, y=None, z=None, current_frame=None):
         if geometry is None:
@@ -3125,6 +3175,8 @@ class DMX_Fixture(PropertyGroup):
                 )
 
     def hide_gobo(self, n=[1, 2], hide=True, current_frame=None):
+        if hide:
+            self.stop_gobo_spin(n)
         for obj in self.collection.objects:
             if "gobo" in obj.get("geometry_type", ""):
                 material = self.gobo_materials[obj.name].material
